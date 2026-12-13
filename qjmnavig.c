@@ -68,6 +68,12 @@ MapPin g_Pins[1000];
 int g_PinCount = 0, g_EditingPinIndex = -1, g_SelectedPins[1000], g_SelectedPinCount = 0, g_RouteStepCount = 0, g_RoutePathCount = 0;
 RouteStep* g_RouteSteps = NULL;
 MapPoint* g_RoutePath = NULL;
+// Boundaries of the last computed route: g_RouteLegEndIdx[m] is the index in
+// g_RoutePath where leg m ends. Legs that could not be routed on connected
+// roads are omitted, and the renderer never joins them with a straight line.
+int g_RouteLegEndIdx[1000];
+int g_RouteLegEndCnt = 0;
+int g_RouteLegGaps = 0;
 double g_TotalRouteDist = 0.0;
 bool g_UseMiles = false, g_SearchRoads = true, g_SearchPostcodes = true;
 
@@ -935,7 +941,14 @@ static void RenderCanvasRegion(HWND hwnd, const RECT* r1, const RECT* r2, bool d
     double main_hwy_min_zoom = g_WorldMapMaxZoom / 3.0;
     double hwy_zoom_threshold = (g_WorldMapMaxZoom * g_HighwayZoomMult) / 3.0;
     bool low_poly_mode = (g_Zoom <= g_WorldMapMaxZoom);
-    double min_feat_deg = (g_EditMode ? 0.5 : (low_poly_mode ? 0.75 : 1.5)) / g_Zoom;
+    // Reduced level of detail while the user is actively zooming or panning:
+    // coarser feature culling, decimation and road visibility keep interaction
+    // responsive on continent-sized datasets. The full-detail render runs when
+    // the interaction timer (WM_TIMER id 2) fires after the gesture ends.
+    bool interactive_lod = g_InteractiveCanvas;
+    double lod_mult = interactive_lod ? 4.0 : 1.0;
+    if (interactive_lod) hwy_zoom_threshold *= 4.0;
+    double min_feat_deg = (g_EditMode ? 0.5 : (low_poly_mode ? 0.75 : 1.5)) / g_Zoom * lod_mult;
     bool has_non_world = HasNonWorldChunks();
     bool want_labels = (draw_labels && !is_strip && g_ShowLabels && g_Zoom >= main_hwy_min_zoom);
 
@@ -1047,7 +1060,8 @@ static void RenderCanvasRegion(HWND hwnd, const RECT* r1, const RECT* r2, bool d
 
             uint32_t pt_idx = 0;
             int last_px = -999999, last_py = -999999;
-            int min_px_step = (low_poly_mode || f->is_area) ? 1 : 2;
+            int min_px_step = (low_poly_mode || f->is_area) ? (interactive_lod ? 3 : 1)
+                                                            : (interactive_lod ? 4 : 2);
             const float* f_pts = points + f->pt_off;
 
             if (!has_rot) {
@@ -1113,7 +1127,7 @@ static void RenderCanvasRegion(HWND hwnd, const RECT* r1, const RECT* r2, bool d
                                     LabelCand* tmp = (LabelCand*)realloc(label_cands, label_cand_cap * sizeof(LabelCand));
                                     if (tmp) label_cands = tmp;
                                 }
-                                if (label_cands && label_cand_cnt < label_cand_cap) {
+                                if (label_cands && label_cand_cnt < label_cand_cap && label_cand_cnt < 4000) {
                                     LabelCand* lc = &label_cands[label_cand_cnt++];
                                     strcpy(lc->txt, clean_txt);
                                     lc->hash = HashLabelStr(lc->txt);
@@ -1960,7 +1974,7 @@ void DrawOverlay(HDC hdc, int w, int h) {
         
         SelectObject(hdc, GetStockObject(NULL_BRUSH));
         SelectObject(hdc, routePen);
-        
+
         POINT* screen_pts = malloc(g_RoutePathCount * sizeof(POINT));
         for (int i = 0; i < g_RoutePathCount; i++) {
             double px, py;
@@ -1968,8 +1982,22 @@ void DrawOverlay(HDC hdc, int w, int h) {
             screen_pts[i].x = (LONG)px;
             screen_pts[i].y = (LONG)py;
         }
-        
-        Polyline(hdc, screen_pts, g_RoutePathCount);
+
+        if (g_RouteLegEndCnt > 0) {
+            // Draw each leg as its own polyline: legs that could not be routed
+            // on roads were omitted, so they must not be joined by a straight
+            // line across missing roads.
+            int start = 0;
+            for (int m = 0; m < g_RouteLegEndCnt; m++) {
+                int end = g_RouteLegEndIdx[m];
+                if (end > g_RoutePathCount) end = g_RoutePathCount;
+                if (end - start >= 2) Polyline(hdc, screen_pts + start, end - start);
+                start = end;
+            }
+            if (g_RoutePathCount - start >= 2) Polyline(hdc, screen_pts + start, g_RoutePathCount - start);
+        } else {
+            Polyline(hdc, screen_pts, g_RoutePathCount);
+        }
         free(screen_pts);
         DeleteObject(routePen);
     }
@@ -2397,8 +2425,14 @@ static void CalculateRouteForPins(
     typedef struct { uint32_t c, f, p; float lon, lat; int parent; float g, f_score; uint8_t fc; bool closed; } RNode;
     typedef struct { uint32_t id; float f; } HeapNode;
 
+    // Track per-leg results so callers can skip unroutable legs (no straight
+    // line is ever drawn across areas without roads).
+    g_RouteLegEndCnt = 0;
+    g_RouteLegGaps = 0;
+
     for (int p_idx = 0; p_idx < pin_count - 1; p_idx++) {
         const MapPin* pA = &pins[p_idx]; const MapPin* pB = &pins[p_idx+1];
+        int leg_start_cnt = *out_path_cnt;
         
         uint32_t rn_cap = 50000;
         RNode* rnodes = malloc(rn_cap * sizeof(RNode));
@@ -2452,10 +2486,10 @@ static void CalculateRouteForPins(
             if (mem_fail) break;
         }
 
-        if (rn_cnt == 0 || mem_fail) { free(rnodes); continue; }
+        if (rn_cnt == 0 || mem_fail) { free(rnodes); g_RouteLegGaps++; continue; }
 
         SNode* snodes = malloc(rn_cnt * sizeof(SNode));
-        if (!snodes) { free(rnodes); continue; }
+        if (!snodes) { free(rnodes); g_RouteLegGaps++; continue; }
         for(uint32_t i=0; i<rn_cnt; i++) { snodes[i].id = i; snodes[i].lon = rnodes[i].lon; snodes[i].lat = rnodes[i].lat; }
         qsort(snodes, rn_cnt, sizeof(SNode), cmp_snode);
 
@@ -2493,7 +2527,7 @@ static void CalculateRouteForPins(
             }
         }
 
-        if (start_id == -1 || end_id == -1) { free(snodes); free(rnodes); continue; }
+        if (start_id == -1 || end_id == -1) { free(snodes); free(rnodes); g_RouteLegGaps++; continue; }
 
         float heur_weight = (route_mode == 0) ? 0.22f : 1.0f;
         rnodes[start_id].g = 0;
@@ -2501,7 +2535,7 @@ static void CalculateRouteForPins(
 
         uint32_t heap_cap = rn_cnt > 10000000 ? 10000000 : (rn_cnt * 2 < 1000 ? 1000 : rn_cnt * 2);
         HeapNode* heap = malloc(heap_cap * sizeof(HeapNode));
-        if (!heap) { free(snodes); free(rnodes); continue; }
+        if (!heap) { free(snodes); free(rnodes); g_RouteLegGaps++; continue; }
         uint32_t heap_size = 0;
         
         heap[heap_size].id = start_id; heap[heap_size].f = rnodes[start_id].f_score; heap_size++;
@@ -2530,7 +2564,7 @@ static void CalculateRouteForPins(
 
             if (rnodes[u].p > 0 && u > 0 && rnodes[u-1].c == rnodes[u].c && rnodes[u-1].f == rnodes[u].f) {
                 float d = Haversine(rnodes[u].lat, rnodes[u].lon, rnodes[u-1].lat, rnodes[u-1].lon);
-                if (d < 35.0f) {
+                if (d < 800.0f) {
                     neighbors[n_cnt] = u - 1;
                     costs[n_cnt] = d * road_mult;
                     n_cnt++;
@@ -2538,7 +2572,7 @@ static void CalculateRouteForPins(
             }
             if (u + 1 < rn_cnt && rnodes[u+1].c == rnodes[u].c && rnodes[u+1].f == rnodes[u].f) {
                 float d = Haversine(rnodes[u].lat, rnodes[u].lon, rnodes[u+1].lat, rnodes[u+1].lon);
-                if (d < 35.0f) {
+                if (d < 800.0f) {
                     neighbors[n_cnt] = u + 1;
                     costs[n_cnt] = d * road_mult;
                     n_cnt++;
@@ -2663,228 +2697,79 @@ static void CalculateRouteForPins(
             }
         }
         
+        if (*out_path_cnt > leg_start_cnt) {
+            if (g_RouteLegEndCnt < 1000) g_RouteLegEndIdx[g_RouteLegEndCnt++] = *out_path_cnt;
+        } else {
+            g_RouteLegGaps++;
+        }
         free(heap); free(snodes); free(rnodes);
     }
     LeaveCriticalSection(&g_FileCS);
 }
+// Road-network routing only. Legs between pins that have no connected road
+// path are skipped entirely (g_RouteLegGaps); no straight line is ever drawn
+// across areas without roads.
 void CalculateRoute() {
-    if (g_RoutePath) free(g_RoutePath);
-    g_RoutePath = NULL;
+    if (g_RoutePath) { free(g_RoutePath); g_RoutePath = NULL; }
+    if (g_RouteSteps) { free(g_RouteSteps); g_RouteSteps = NULL; }
     g_RouteStepCount = 0;
     g_RoutePathCount = 0;
     g_TotalRouteDist = 0.0;
     g_LegendScrollY = 0.0f;
-    
+    ShowWindow(hProgress, SW_HIDE);
+    ShowWindow(hStatusCancel, SW_HIDE);
+
     if (g_SelectedPinCount < 2) {
         ShowWindow(hBtnCancel, SW_HIDE);
         ShowWindow(hCboRouteType, SW_HIDE);
-        ShowWindow(hProgress, SW_HIDE);
-        ShowWindow(hStatusCancel, SW_HIDE);
+        UpdateLegendWindow(g_hMainWnd);
         return;
     }
 
     char sys_measure[2] = "0";
     GetLocaleInfoA(LOCALE_USER_DEFAULT, LOCALE_IMEASURE, sys_measure, 2);
-    g_UseMiles = (sys_measure[0] == '1'); 
+    g_UseMiles = (sys_measure[0] == '1');
 
-    int total_work_steps = 0;
-    for (int p = 0; p < g_SelectedPinCount - 1; p++) {
-        MapPin* pA = &g_Pins[g_SelectedPins[p]];
-        MapPin* pB = &g_Pins[g_SelectedPins[p+1]];
-        double dist_km = Haversine(pA->lat, pA->lon, pB->lat, pB->lon);
-        total_work_steps += (int)(dist_km * 50.0) + 21;
+    static MapPin pins[1000];
+    int pin_cnt = 0;
+    for (int i = 0; i < g_SelectedPinCount && pin_cnt < 1000; i++) {
+        int idx = g_SelectedPins[i];
+        if (idx < 0 || idx >= g_PinCount) continue;
+        pins[pin_cnt++] = g_Pins[idx];
+    }
+    if (pin_cnt < 2) {
+        ShowWindow(hBtnCancel, SW_HIDE);
+        ShowWindow(hCboRouteType, SW_HIDE);
+        UpdateLegendWindow(g_hMainWnd);
+        return;
     }
 
-    g_CancelRouting = false;
-    ShowWindow(hProgress, SW_SHOW);
-    ShowWindow(hStatusCancel, SW_SHOW);
-    SendMessage(hProgress, PBM_SETRANGE32, 0, total_work_steps > 0 ? total_work_steps : 1);
-    SendMessage(hProgress, PBM_SETPOS, 0, 0);
-
-    int current_work_step = 0;
-
-    for (int p = 0; p < g_SelectedPinCount - 1; p++) {
-        MapPin* pA = &g_Pins[g_SelectedPins[p]];
-        MapPin* pB = &g_Pins[g_SelectedPins[p+1]];
-
-        double dist_km = Haversine(pA->lat, pA->lon, pB->lat, pB->lon);
-        g_TotalRouteDist += g_UseMiles ? (dist_km * 0.621371) : dist_km;
-
-        g_RoutePath = realloc(g_RoutePath, (g_RoutePathCount + 1) * sizeof(MapPoint));
-        g_RoutePath[g_RoutePathCount].lon = pA->lon;
-        g_RoutePath[g_RoutePathCount].lat = pA->lat;
-        g_RoutePathCount++;
-
-        int steps = (int)(dist_km * 50.0) + 20;
-        double dx = pB->lon - pA->lon;
-        double dy = pB->lat - pA->lat;
-        
-        int last_chunk = -1;
-        int last_feat = -1;
-        int last_pt = -1;
-        double last_x = 0; 
-        double last_y = 0;
-        char last_road[128] = "";
-        double accum_dist = 0;
-
-        for (int s = 0; s <= steps; s++) {
-            current_work_step++;
-            if (current_work_step % 5 == 0) {
-                SendMessage(hProgress, PBM_SETPOS, current_work_step, 0);
-                MSG msg;
-                while (PeekMessage(&msg, NULL, 0, 0, PM_REMOVE)) {
-                    TranslateMessage(&msg);
-                    DispatchMessage(&msg);
-                }
-                if (g_CancelRouting) {
-                    if (g_RoutePath) free(g_RoutePath);
-                    g_RoutePath = NULL;
-                    g_RoutePathCount = 0;
-                    g_RouteStepCount = 0;
-                    g_TotalRouteDist = 0.0;
-                    g_SelectedPinCount = 0;
-                    ShowWindow(hProgress, SW_HIDE);
-                    ShowWindow(hStatusCancel, SW_HIDE);
-                    ShowWindow(hBtnCancel, SW_HIDE);
-                    ShowWindow(hCboRouteType, SW_HIDE);
-                    return;
-                }
-            }
-
-            double slon = pA->lon + dx * (s / (double)steps);
-            double slat = pA->lat + dy * (s / (double)steps);
-
-            double min_d = 999999;
-            char best_road[128] = "Unnamed Road";
-            int best_chunk = -1;
-            int best_feat = -1;
-            int best_pt = -1;
-
-            for (uint32_t c = 0; c < g_ChunkCount; c++) {
-                MapChunk* mc = &g_Chunks[c];
-                if (slon < mc->min_lon - 0.02 || slon > mc->max_lon + 0.02 || slat < mc->min_lat - 0.02 || slat > mc->max_lat + 0.02) {
-                    continue;
-                }
-
-                uint8_t* data = GetChunkData(c);
-                if (!data) continue;
-                
-                uint32_t f_cnt = *(uint32_t*)data;
-                PFeat* feats = (PFeat*)(data + 12);
-                float* points = (float*)(data + 12 + f_cnt * sizeof(PFeat));
-                char* strings = (char*)((uint8_t*)points + (*(uint32_t*)(data+4)) * sizeof(float));
-                
-                for (uint32_t i = 0; i < f_cnt; i++) {
-                    PFeat* f = &feats[i];
-                    if (f->fc != CLASS_HWY_MAIN && f->fc != CLASS_HWY_MINOR) continue;
-                    if (slon < f->min_lon - 0.02 || slon > f->max_lon + 0.02 || slat < f->min_lat - 0.02 || slat > f->max_lat + 0.02) continue;
-
-                    for (uint32_t j = 0; j < f->pt_cnt; j++) {
-                        double px = points[f->pt_off + j*2];
-                        double py = points[f->pt_off + j*2 + 1];
-                        double ddx = px - slon;
-                        double ddy = py - slat;
-                        double d = ddx*ddx + ddy*ddy;
-                        
-                        if (g_RouteMode == 0 && f->fc == CLASS_HWY_MAIN) d *= 0.005;
-                        
-                        if (last_chunk != -1) {
-                            if (c == (uint32_t)last_chunk && i == (uint32_t)last_feat) {
-                                d *= 0.0001; 
-                            } else {
-                                double tdx = px - last_x;
-                                double tdy = py - last_y;
-                                if (tdx*tdx + tdy*tdy < 0.00000001) {
-                                    d *= 0.0001; 
-                                } else if (f->name_off && strlen(last_road) > 0 && strcmp(strings + f->name_off, last_road) == 0) {
-                                    d *= 0.001; 
-                                }
-                            }
-                        } else if (f->name_off && strlen(last_road) > 0 && strcmp(strings + f->name_off, last_road) == 0) {
-                            d *= 0.001; 
-                        }
-
-                        if (d < min_d) {
-                            min_d = d;
-                            best_chunk = c;
-                            best_feat = i;
-                            best_pt = j;
-                            if (f->name_off) {
-                                SanitizeDisplayString(strings + f->name_off, best_road, sizeof(best_road));
-                                if (strlen(best_road) == 0) strcpy(best_road, "Unnamed Road");
-                            } else {
-                                strcpy(best_road, (f->fc == CLASS_HWY_MAIN) ? "Main Highway" : "Local Road");
-                            }
-                        }
-                    }
-                }
-            }
-
-            if (best_chunk != -1) {
-                uint8_t* b_data = GetChunkData(best_chunk);
-                PFeat* b_feats = (PFeat*)(b_data + 12);
-                float* b_points = (float*)(b_data + 12 + (*(uint32_t*)b_data) * sizeof(PFeat));
-                PFeat* b_f = &b_feats[best_feat];
-
-                if (best_chunk == last_chunk && best_feat == last_feat && best_pt != last_pt && last_pt != -1) {
-                    int step_dir = (best_pt > last_pt) ? 1 : -1;
-                    for (int k = last_pt + step_dir; k != best_pt; k += step_dir) {
-                        g_RoutePath = realloc(g_RoutePath, (g_RoutePathCount + 1) * sizeof(MapPoint));
-                        g_RoutePath[g_RoutePathCount].lon = b_points[b_f->pt_off + k*2];
-                        g_RoutePath[g_RoutePathCount].lat = b_points[b_f->pt_off + k*2 + 1];
-                        g_RoutePathCount++;
-                    }
-                }
-                
-                if (best_chunk != last_chunk || best_feat != last_feat || best_pt != last_pt) {
-                    g_RoutePath = realloc(g_RoutePath, (g_RoutePathCount + 1) * sizeof(MapPoint));
-                    g_RoutePath[g_RoutePathCount].lon = b_points[b_f->pt_off + best_pt*2];
-                    g_RoutePath[g_RoutePathCount].lat = b_points[b_f->pt_off + best_pt*2 + 1];
-                    g_RoutePathCount++;
-                }
-                last_chunk = best_chunk;
-                last_feat = best_feat;
-                last_pt = best_pt;
-                last_x = b_points[b_f->pt_off + best_pt*2];
-                last_y = b_points[b_f->pt_off + best_pt*2 + 1];
-            }
-
-            double step_len = dist_km / steps;
-            if (strcmp(best_road, last_road) != 0) {
-                if (strlen(last_road) > 0) {
-                    g_RouteSteps = realloc(g_RouteSteps, (g_RouteStepCount + 1) * sizeof(RouteStep));
-                    snprintf(g_RouteSteps[g_RouteStepCount].text, 256, "Take %.128s", last_road);
-                    g_RouteSteps[g_RouteStepCount].dist = accum_dist;
-                    g_RouteStepCount++;
-                }
-                strcpy(last_road, best_road);
-                accum_dist = step_len;
-            } else {
-                accum_dist += step_len;
-            }
-        }
-        if (accum_dist > 0) {
-            g_RouteSteps = realloc(g_RouteSteps, (g_RouteStepCount + 1) * sizeof(RouteStep));
-            snprintf(g_RouteSteps[g_RouteStepCount].text, 256, "Take %.128s", last_road);
-            g_RouteSteps[g_RouteStepCount].dist = accum_dist;
-            g_RouteStepCount++;
-        }
-
-        g_RoutePath = realloc(g_RoutePath, (g_RoutePathCount + 1) * sizeof(MapPoint));
-        g_RoutePath[g_RoutePathCount].lon = pB->lon;
-        g_RoutePath[g_RoutePathCount].lat = pB->lat;
-        g_RoutePathCount++;
-    }
-
-    ShowWindow(hProgress, SW_HIDE);
-    ShowWindow(hStatusCancel, SW_HIDE);
+    CalculateRouteForPins(pins, pin_cnt, g_RouteMode,
+                          &g_RoutePath, &g_RoutePathCount,
+                          &g_RouteSteps, &g_RouteStepCount,
+                          &g_TotalRouteDist, &g_UseMiles);
 
     if (g_RoutePathCount > 0) {
         ShowWindow(hBtnCancel, SW_SHOW);
         ShowWindow(hCboRouteType, SW_SHOW);
+        if (g_RouteLegGaps > 0) {
+            char msg[256];
+            snprintf(msg, sizeof(msg),
+                     "%d leg(s) could not be routed on roads and were skipped.\n"
+                     "The route only follows connected roads.",
+                     g_RouteLegGaps);
+            MessageBoxA(g_hMainWnd, msg, "Routing", MB_OK | MB_ICONINFORMATION);
+        }
+    } else {
+        ShowWindow(hBtnCancel, SW_HIDE);
+        ShowWindow(hCboRouteType, SW_HIDE);
+        MessageBoxA(g_hMainWnd,
+                    "No road route could be found between the selected pins.\n"
+                    "Pins must be near connected roads on the loaded map.",
+                    "Routing", MB_OK | MB_ICONWARNING);
     }
+    UpdateLegendWindow(g_hMainWnd);
 }
-
 static DWORD WINAPI BackgroundLoadMapsThread(LPVOID lpParam) {
     LoadThreadArgs* args = (LoadThreadArgs*)lpParam;
     if (args->maps_str[0]) {
